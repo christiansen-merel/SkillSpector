@@ -793,11 +793,15 @@ def test_copilot_transport_isolates_config_and_keeps_prompt_on_stdin(
     monkeypatch.setenv("COPILOT_PROVIDER_BASE_URL", "https://untrusted.invalid")
     monkeypatch.setenv("GH_TOKEN", "secret")
     monkeypatch.setattr(_agent_cli, "find_binary", lambda _: "/usr/bin/copilot")
-    process = _FakePopen(stdout=b"analysis\n")
+    process = _FakePopen(
+        stdout=b'{"type":"assistant.message","data":{"content":"analysis"}}\n'
+        b'{"type":"result","exitCode":0}\n'
+    )
 
     def spawn(argv: list[str], **kwargs):
         assert argv[0] == "/usr/bin/copilot"
         assert argv[argv.index("--available-tools") + 1] == ""
+        assert argv[argv.index("--output-format") + 1] == "json"
         for flag in (
             "--disable-builtin-mcps",
             "--no-custom-instructions",
@@ -837,6 +841,50 @@ def test_copilot_model_validation_and_fail_closed_output() -> None:
         _agent_cli._build_copilot_argv("copilot", "--allow-all")
     with pytest.raises(AgentCLIError, match="empty stdout"):
         _agent_cli._parse_copilot_output(" \n")
+
+
+def test_copilot_jsonl_preserves_long_structured_responses() -> None:
+    from skillspector.llm_utils import _extract_json_object
+
+    payload = {"description": "a long assessment " * 100 + '\nwith "quotes" and `code`'}
+    content = json.dumps(payload)
+    events = [
+        {"type": "user.message", "data": {"content": "not the response"}},
+        {"type": "assistant.message", "data": {"content": "Analyzing..."}},
+        {"type": "assistant.message_delta", "data": {"deltaContent": "not the response"}},
+        {"type": "assistant.message", "data": {"content": content}},
+        {"type": "result", "exitCode": 0},
+    ]
+    parsed = _agent_cli._parse_copilot_output("\n".join(map(json.dumps, events)))
+    assert parsed == content
+    assert _extract_json_object(parsed) == payload
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        ["plain text"],
+        [[]],
+        [{"type": "result", "exitCode": 0}],
+        [{"type": "assistant.message", "data": {"content": "{}"}}],
+        [
+            {"type": "assistant.message", "data": {"content": "{}"}},
+            {"type": "session.error", "data": {"message": "failed"}},
+            {"type": "result", "exitCode": 0},
+        ],
+        [
+            {"type": "assistant.message", "data": {"content": "{}"}},
+            {"type": "result", "exitCode": 1},
+        ],
+        [
+            {"type": "assistant.message", "data": {"content": "{}"}},
+            {"type": "result"},
+        ],
+    ],
+)
+def test_copilot_jsonl_rejects_failed_or_incomplete_sessions(events: list[object]) -> None:
+    with pytest.raises(AgentCLIError):
+        _agent_cli._parse_copilot_output("\n".join(map(json.dumps, events)))
 
 
 @pytest.mark.parametrize("config", ["not JSON", "[]"])

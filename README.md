@@ -991,6 +991,8 @@ instructions disabled, and temporary configuration/state. Only login data from
 configuration; user settings, hooks, plugins and MCP configuration are not copied.
 No inference is performed by the availability check: missing or expired login
 is reported when the first analysis call runs. Each call consumes your Copilot plan.
+Responses use Copilot's JSONL output to preserve JSON strings without terminal
+line wrapping; failed or incomplete sessions are rejected.
 
 ### CLI Options
 

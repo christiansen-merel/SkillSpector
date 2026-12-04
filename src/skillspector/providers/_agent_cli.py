@@ -395,6 +395,7 @@ def _build_copilot_argv(binary: str, model: str, max_output_tokens: int = 0) -> 
     Piped stdin selects non-interactive mode without ``-p`` (which would
     replace stdin). ``--available-tools ""`` removes all tool definitions;
     omitting the empty string would leave the default tools enabled.
+    JSONL output preserves response bytes, unlike text mode's Markdown renderer.
     Copilot has no max-output-token flag; the shared runner caps output bytes.
     """
     model_arg = ["--model", _validate_model_label(model)] if model else []
@@ -408,6 +409,8 @@ def _build_copilot_argv(binary: str, model: str, max_output_tokens: int = 0) -> 
         "--no-experimental",
         "--no-ask-user",
         "--silent",
+        "--output-format",
+        "json",
         "--stream",
         "off",
         *model_arg,
@@ -470,11 +473,40 @@ def _prepare_copilot_env(
 
 
 def _parse_copilot_output(raw: str) -> str:
-    """Copilot ``--silent --stream off`` emits only the assistant response."""
-    text = raw.strip()
-    if not text:
+    """Extract the final assistant message from a successful JSONL session.
+
+    Text output wraps long lines even when stdout is a pipe, corrupting JSON
+    string values. ``assistant.message.data.content`` is the unrendered text.
+    """
+    if not raw.strip():
         raise AgentCLIError("copilot returned empty stdout; run `copilot login` if needed")
-    return text
+    last_text: str | None = None
+    completed = False
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise AgentCLIError("copilot returned malformed JSONL output") from exc
+        if not isinstance(event, dict):
+            raise AgentCLIError("copilot returned a non-object JSONL event")
+        kind = event.get("type")
+        if kind == "session.error":
+            raise AgentCLIError("copilot reported a session error")
+        if kind == "result":
+            if type(event.get("exitCode")) is not int or event["exitCode"] != 0:
+                raise AgentCLIError("copilot reported an unsuccessful session result")
+            completed = True
+        elif kind == "assistant.message":
+            data = event.get("data")
+            if isinstance(data, dict):
+                content = data.get("content")
+                if isinstance(content, str) and content.strip():
+                    last_text = content.strip()
+    if not completed or last_text is None:
+        raise AgentCLIError("copilot returned no completed assistant response in JSONL output")
+    return last_text
 
 
 def _copilot_auth_check(binary: str) -> tuple[bool, str | None]:
