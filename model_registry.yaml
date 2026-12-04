@@ -65,3 +65,11 @@ models:
   "gemini-3.5-flash":
     context_length: 1048576
     max_output_tokens: 65536
+
+  "gpt-6.1-terra":
+    context_length: 1048576
+    max_output_tokens: 128000
+
+  "gpt-6-luna":
+    context_length: 1048576
+    max_output_tokens: 128000
