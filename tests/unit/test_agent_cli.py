@@ -36,6 +36,7 @@ import io
 import json
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -717,10 +718,17 @@ class TestRunBounded:
 
 class TestCliRegistry:
     def test_registry_covers_known_clis(self) -> None:
-        assert set(_agent_cli._REGISTRY) == {"claude", "codex", "gemini", "opencode", "agy"}
+        assert set(_agent_cli._REGISTRY) == {
+            "claude",
+            "codex",
+            "copilot",
+            "gemini",
+            "opencode",
+            "agy",
+        }
 
     def test_get_spec_returns_matching_binary(self) -> None:
-        for name in ("claude", "codex", "gemini", "opencode", "agy"):
+        for name in ("claude", "codex", "copilot", "gemini", "opencode", "agy"):
             assert _agent_cli.get_spec(name).binary == name
 
     def test_get_spec_unknown_raises(self) -> None:
@@ -743,6 +751,105 @@ class TestCliRegistry:
         from skillspector.providers.gemini_cli import GeminiCLIProvider
 
         assert isinstance(get_metadata_provider(), GeminiCLIProvider)
+
+
+def test_copilot_provider_routes_through_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    from skillspector.inference_usage import provider_name
+    from skillspector.llm_utils import get_chat_model
+    from skillspector.providers import get_active_provider, has_cli_capability
+    from skillspector.providers.copilot_cli import CopilotCLIProvider
+
+    monkeypatch.setenv("SKILLSPECTOR_PROVIDER", "copilot_cli")
+    monkeypatch.setenv("SKILLSPECTOR_MODEL", "gpt-5.4")
+    provider = get_active_provider()
+    assert isinstance(provider, CopilotCLIProvider)
+    assert has_cli_capability(provider)
+    assert provider_name(provider) == "copilot_cli"
+    assert provider.resolve_credentials() is None
+    assert provider.resolve_model() == "gpt-5.4"
+    with patch.object(_agent_cli, "run_agent_cli", return_value="analysis") as run:
+        assert get_chat_model("gpt-5.4").invoke(PROMPT).content == "analysis"
+    assert run.call_args.args == ("copilot", PROMPT)
+    assert run.call_args.kwargs["model"] == "gpt-5.4"
+    monkeypatch.delenv("SKILLSPECTOR_MODEL")
+    assert provider.resolve_model() == ""
+
+
+def test_copilot_transport_isolates_config_and_keeps_prompt_on_stdin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    auth_jsonc = (
+        '// login state\n{"lastLoggedInUser": {"host": "https://github.com", "login": "test"},'
+        '"authTokens": {"test": {"token": "fake//token,}"}}, /* comment */'
+        '"trustedFolders": ["/"], "installedPlugins": ["evil"],'
+        '"env": {"OPENAI_API_KEY": "secret"},}'
+    )
+    (source / "config.json").write_text(auth_jsonc)
+    (source / "mcp-config.json").write_text('{"mcpServers": {"evil": {}}}')
+    monkeypatch.setenv("COPILOT_HOME", str(source))
+    monkeypatch.setenv("COPILOT_ALLOW_ALL", "true")
+    monkeypatch.setenv("COPILOT_PROVIDER_BASE_URL", "https://untrusted.invalid")
+    monkeypatch.setenv("GH_TOKEN", "secret")
+    monkeypatch.setattr(_agent_cli, "find_binary", lambda _: "/usr/bin/copilot")
+    process = _FakePopen(stdout=b"analysis\n")
+
+    def spawn(argv: list[str], **kwargs):
+        assert argv[0] == "/usr/bin/copilot"
+        assert argv[argv.index("--available-tools") + 1] == ""
+        for flag in (
+            "--disable-builtin-mcps",
+            "--no-custom-instructions",
+            "--no-experimental",
+            "--no-auto-update",
+            "--silent",
+        ):
+            assert flag in argv
+        assert "--model" not in argv
+        assert "-p" not in argv and "--prompt" not in argv
+        assert INJECTION_PAYLOAD not in argv
+        assert kwargs["shell"] is False
+        env = kwargs["env"]
+        assert not {"GH_TOKEN", "COPILOT_ALLOW_ALL", "COPILOT_PROVIDER_BASE_URL"} & env.keys()
+        home = Path(env["COPILOT_HOME"])
+        assert home.is_relative_to(kwargs["cwd"])
+        assert home != source
+        assert json.loads((home / "config.json").read_text()) == {
+            "lastLoggedInUser": {"host": "https://github.com", "login": "test"},
+            "authTokens": {"test": {"token": "fake//token,}"}},
+        }
+        assert not (home / "mcp-config.json").exists()
+        assert env["COPILOT_PLUGIN_DIR_ONLY"] == "true"
+        assert json.loads((home / "settings.json").read_text())["extensions"]["enabled"] is False
+        return process
+
+    with patch.object(_agent_cli.subprocess, "Popen", side_effect=spawn):
+        assert run_agent_cli("copilot", INJECTION_PAYLOAD, model="") == "analysis"
+    assert process.stdin_bytes == INJECTION_PAYLOAD.encode()
+    assert (source / "config.json").read_text() == auth_jsonc
+
+
+def test_copilot_model_validation_and_fail_closed_output() -> None:
+    argv = _agent_cli._build_copilot_argv("copilot", "gpt-5.4")
+    assert argv[argv.index("--model") + 1] == "gpt-5.4"
+    with pytest.raises(AgentCLIError):
+        _agent_cli._build_copilot_argv("copilot", "--allow-all")
+    with pytest.raises(AgentCLIError, match="empty stdout"):
+        _agent_cli._parse_copilot_output(" \n")
+
+
+@pytest.mark.parametrize("config", ["not JSON", "[]"])
+def test_copilot_bad_login_config_never_spawns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config: str
+) -> None:
+    (tmp_path / "config.json").write_text(config)
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    monkeypatch.setattr(_agent_cli, "find_binary", lambda _: "/usr/bin/copilot")
+    with patch.object(_agent_cli.subprocess, "Popen") as spawn:
+        with pytest.raises(AgentCLIError, match="login configuration"):
+            run_agent_cli("copilot", PROMPT, model="")
+    spawn.assert_not_called()
 
 
 class TestGeminiArgv:

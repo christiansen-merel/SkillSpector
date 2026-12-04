@@ -476,6 +476,7 @@ def test_cli_scan_help_lists_every_available_provider() -> None:
         "gemini",
         "claude_cli",
         "codex_cli",
+        "copilot_cli",
         "gemini_cli",
     ):
         assert provider in result.output

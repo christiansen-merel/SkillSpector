@@ -58,6 +58,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from skillspector.logging_config import get_logger
@@ -381,6 +382,104 @@ def _parse_codex_output(raw: str) -> str:
             f"codex returned no assistant message in JSONL output; raw={raw[:400]!r}"
         )
     return last_text
+
+
+# ---------------------------------------------------------------------------
+# GitHub Copilot CLI invocation (transport verified against 1.0.118)
+# ---------------------------------------------------------------------------
+
+
+def _build_copilot_argv(binary: str, model: str, max_output_tokens: int = 0) -> list[str]:
+    """Use stdin as the prompt, with no tool definitions or ambient extensions.
+
+    Piped stdin selects non-interactive mode without ``-p`` (which would
+    replace stdin). ``--available-tools ""`` removes all tool definitions;
+    omitting the empty string would leave the default tools enabled.
+    Copilot has no max-output-token flag; the shared runner caps output bytes.
+    """
+    model_arg = ["--model", _validate_model_label(model)] if model else []
+    return [
+        binary,
+        "--no-auto-update",
+        "--available-tools",
+        "",
+        "--disable-builtin-mcps",
+        "--no-custom-instructions",
+        "--no-experimental",
+        "--no-ask-user",
+        "--silent",
+        "--stream",
+        "off",
+        *model_arg,
+    ]
+
+
+def _prepare_copilot_env(
+    base_env: dict[str, str], temp_root: str, argv: list[str]
+) -> dict[str, str]:
+    """Isolate all Copilot state, copying only the local login metadata/tokens.
+
+    Copilot's config.json is JSONC. Match strings before comments/commas so
+    token values and https:// hosts remain byte-for-byte unchanged.
+    No user settings, MCP servers, hooks, plugins or provider overrides cross.
+    """
+    source_home = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+    config_path = source_home / "config.json"
+    auth: dict[str, Any] = {}
+    try:
+        raw = config_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raw = "{}"
+    raw = re.sub(
+        r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/',
+        lambda match: match[0] if match[0].startswith('"') else "",
+        raw,
+    )
+    raw = re.sub(
+        r'"(?:\\.|[^"\\])*"|,\s*(?=[}\]])',
+        lambda match: match[0] if match[0].startswith('"') else "",
+        raw,
+    )
+    try:
+        config = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise AgentCLIError("copilot login configuration is invalid; run `copilot login`") from exc
+    if not isinstance(config, dict):
+        raise AgentCLIError("copilot login configuration must be a JSON object")
+    for key in ("lastLoggedInUser", "loggedInUsers", "copilotTokens", "authTokens"):
+        if key in config:
+            auth[key] = config[key]
+
+    copilot_home = Path(temp_root) / "copilot"
+    copilot_home.mkdir(mode=0o700)
+    auth_path = copilot_home / "config.json"
+    auth_path.touch(mode=0o600)
+    auth_path.write_text(json.dumps(auth), encoding="utf-8")
+    (copilot_home / "settings.json").write_text(
+        json.dumps({"extensions": {"enabled": False}, "autoUpdate": False}),
+        encoding="utf-8",
+    )
+    return {
+        **base_env,
+        "COPILOT_HOME": str(copilot_home),
+        "COPILOT_CACHE_HOME": str(Path(temp_root) / "cache"),
+        "COPILOT_PLUGIN_DIR_ONLY": "true",
+        "COPILOT_DISABLE_LOGIN_SHELL_ENV": "true",
+        "USE_TGREP": "false",
+    }
+
+
+def _parse_copilot_output(raw: str) -> str:
+    """Copilot ``--silent --stream off`` emits only the assistant response."""
+    text = raw.strip()
+    if not text:
+        raise AgentCLIError("copilot returned empty stdout; run `copilot login` if needed")
+    return text
+
+
+def _copilot_auth_check(binary: str) -> tuple[bool, str | None]:
+    """No local auth-status command exists; inference reports missing login."""
+    return True, None
 
 
 # ---------------------------------------------------------------------------
@@ -1021,6 +1120,13 @@ class CliSpec:
 _REGISTRY: dict[str, CliSpec] = {
     "claude": CliSpec("claude", _build_claude_argv, _parse_claude_output, _claude_auth_check),
     "codex": CliSpec("codex", _build_codex_argv, _parse_codex_output, _codex_auth_check),
+    "copilot": CliSpec(
+        "copilot",
+        _build_copilot_argv,
+        _parse_copilot_output,
+        _copilot_auth_check,
+        _prepare_copilot_env,
+    ),
     "gemini": CliSpec("gemini", _build_gemini_argv, _parse_gemini_output, _gemini_auth_check),
     "opencode": CliSpec(
         "opencode",
