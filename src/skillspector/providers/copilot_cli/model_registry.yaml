@@ -1,0 +1,24 @@
+# Model registry — context window and output token limits.
+#
+# Point SKILLSPECTOR_MODEL_REGISTRY at this file (or your own) so the tool
+# knows each model's token budget.  This is the fallback when the dynamic
+# metadata API is unavailable (e.g. open-source deployments).
+#
+# Format:
+#   models:
+#     "<model-label>":
+#       context_length: <int>          # total context window in tokens (required)
+#       max_output_tokens: <int>       # model's max output cap (optional)
+
+models:
+  "gpt-6.1-terra":
+    context_length: 1048576
+    max_output_tokens: 128000
+
+  "gpt-6-luna":
+    context_length: 1048576
+    max_output_tokens: 128000
+
+  "gpt-6.1-sol":
+    context_length: 1050000
+    max_output_tokens: 128000
